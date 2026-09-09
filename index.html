@@ -3759,8 +3759,15 @@ async function fetchAndSaveMarketPrice(item){
   const params = new URLSearchParams();
   if (item.barcode) params.set('barcode', item.barcode);
   if (item.discogs_release_id) params.set('discogs_release_id', item.discogs_release_id);
-  const q = [item.title, item.creator].filter(Boolean).join(' ').trim();
-  if (q) params.set('q', q);
+  // eBay pytamy po tytule posiadanym i (jeśli jest) po tytule oryginału — pozycje
+  // kupione za granicą bywają wystawiane pod innym tytułem niż polski. Worker łączy
+  // oferty z obu fraz w jedną pulę cen (patrz ebayLookup() w cf-worker/worker.js).
+  const titles = [item.title, item.original_title].filter(Boolean);
+  const seen = new Set();
+  for (const t of titles) {
+    const q = [t, item.creator].filter(Boolean).join(' ').trim();
+    if (q && !seen.has(q.toLowerCase())) { seen.add(q.toLowerCase()); params.append('q', q); }
+  }
   if (!params.toString()) return null;
   const res = await fetch(`${FUNCTIONS_BASE}/market-price?${params.toString()}`);
   const data = await res.json();

@@ -133,22 +133,40 @@ async function getEbayToken(env) {
 // historii sprzedanych ofert (Marketplace Insights API) wymaga specjalnej zgody eBay
 // Partner Network, niedostępnej dla zwykłego konta deweloperskiego. To przybliżenie
 // "za ile inni teraz sprzedają", nie prawdziwa cena rynkowa transakcji.
+// `q` może być stringiem albo tablicą stringów — w tym drugim wypadku pytamy eBay
+// osobno o każdy wariant tytułu (np. tytuł posiadany + tytuł oryginału pozycji
+// kupionej za granicą) i łączymy oferty w jedną pulę cen, odsiewając duplikaty po
+// itemId. Zwracany obiekt ma dodatkowe pole `queries` z faktycznie użytymi frazami.
 async function ebayLookup(q, env) {
   if (!env.EBAY_CLIENT_ID || !env.EBAY_CLIENT_SECRET) {
     return { found: false, source: 'eBay', error: 'EBAY_CLIENT_ID/EBAY_CLIENT_SECRET not configured' };
   }
+  const queries = [...new Set((Array.isArray(q) ? q : [q]).map(s => (s || '').trim()).filter(Boolean))];
+  if (!queries.length) return { found: false, source: 'eBay' };
   try {
     const token = await getEbayToken(env);
     const marketplace = env.EBAY_MARKETPLACE_ID || 'EBAY_DE';
-    const searchUrl = new URL('https://api.ebay.com/buy/browse/v1/item_summary/search');
-    searchUrl.searchParams.set('q', q);
-    searchUrl.searchParams.set('limit', '30');
-    const res = await fetch(searchUrl.toString(), {
-      headers: { 'Authorization': `Bearer ${token}`, 'X-EBAY-C-MARKETPLACE-ID': marketplace }
-    });
-    const data = await res.json();
-    const prices = (data.itemSummaries || []).map(i => parseFloat(i.price?.value)).filter(n => !isNaN(n));
-    if (!prices.length) return { found: false, source: 'eBay' };
+    const seen = new Set();
+    const prices = [];
+    let currency = null;
+    for (const query of queries) {
+      const searchUrl = new URL('https://api.ebay.com/buy/browse/v1/item_summary/search');
+      searchUrl.searchParams.set('q', query);
+      searchUrl.searchParams.set('limit', '30');
+      const res = await fetch(searchUrl.toString(), {
+        headers: { 'Authorization': `Bearer ${token}`, 'X-EBAY-C-MARKETPLACE-ID': marketplace }
+      });
+      const data = await res.json();
+      for (const it of data.itemSummaries || []) {
+        if (it.itemId && seen.has(it.itemId)) continue;
+        if (it.itemId) seen.add(it.itemId);
+        const p = parseFloat(it.price?.value);
+        if (isNaN(p)) continue;
+        prices.push(p);
+        if (!currency) currency = it.price?.currency || null;
+      }
+    }
+    if (!prices.length) return { found: false, source: 'eBay', queries };
     prices.sort((a, b) => a - b);
     return {
       found: true,
@@ -157,10 +175,11 @@ async function ebayLookup(q, env) {
       high: prices[prices.length - 1],
       median: prices[Math.floor(prices.length / 2)],
       count: prices.length,
-      currency: data.itemSummaries[0]?.price?.currency || 'EUR'
+      currency: currency || 'EUR',
+      queries
     };
   } catch (e) {
-    return { found: false, source: 'eBay', error: String(e) };
+    return { found: false, source: 'eBay', error: String(e), queries };
   }
 }
 
@@ -195,9 +214,9 @@ async function handleCexPrice(url) {
 }
 
 async function handleEbayPrice(url, env) {
-  const q = url.searchParams.get('q');
-  if (!q) return json({ error: 'missing q' }, 400);
-  return json(await ebayLookup(q, env));
+  const queries = url.searchParams.getAll('q');
+  if (!queries.length) return json({ error: 'missing q' }, 400);
+  return json(await ebayLookup(queries, env));
 }
 
 async function handleDiscogsPrice(url) {
@@ -210,7 +229,9 @@ async function handleDiscogsPrice(url) {
 // zamiast osobnych wywołań z klienta.
 async function handleMarketPrice(url, env) {
   const barcode = url.searchParams.get('barcode');
-  const q = url.searchParams.get('q');
+  // Można podać `q` wielokrotnie (?q=...&q=...) — np. tytuł posiadany i tytuł
+  // oryginału. eBay przeszukujemy wtedy po każdej frazie i łączymy oferty.
+  const queries = url.searchParams.getAll('q');
   const discogsReleaseId = url.searchParams.get('discogs_release_id');
   const results = [];
   if (barcode) {
@@ -221,8 +242,8 @@ async function handleMarketPrice(url, env) {
     const r = await discogsLookup(discogsReleaseId);
     if (r.found) results.push(r);
   }
-  if (q) {
-    const r = await ebayLookup(q, env);
+  if (queries.length) {
+    const r = await ebayLookup(queries, env);
     if (r.found) results.push(r);
   }
   return json({ results, checked_at: new Date().toISOString() });
@@ -245,7 +266,7 @@ async function refreshMarketPrices(env) {
     return;
   }
   const headers = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}`, 'Content-Type': 'application/json' };
-  const selectUrl = `${supaUrl}/rest/v1/items?select=id,barcode,title,creator,type,status,discogs_release_id`
+  const selectUrl = `${supaUrl}/rest/v1/items?select=id,barcode,title,original_title,creator,type,status,discogs_release_id`
     + `&status=eq.owned&order=market_price_updated_at.asc.nullsfirst&limit=${PRICE_REFRESH_BATCH_SIZE}`;
   const itemsRes = await fetch(selectUrl, { headers });
   const items = await itemsRes.json();
@@ -263,9 +284,11 @@ async function refreshMarketPrices(env) {
       const r = await discogsLookup(item.discogs_release_id);
       if (r.found) results.push(r);
     }
-    if (item.title) {
-      const q = [item.title, item.creator].filter(Boolean).join(' ');
-      const r = await ebayLookup(q, env);
+    if (item.title || item.original_title) {
+      const queries = [item.title, item.original_title]
+        .filter(Boolean)
+        .map(t => [t, item.creator].filter(Boolean).join(' '));
+      const r = await ebayLookup(queries, env);
       if (r.found) results.push(r);
     }
     const now = new Date().toISOString();
