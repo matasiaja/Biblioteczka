@@ -1675,6 +1675,9 @@ let lookupLog = [];
 // poza state, bo to tylko pochodna danych do obsługi kliknięć w perfRowHtml(), nie
 // coś co appka musi pamiętać między odświeżeniami.
 let PERF_RANKING_CACHE = [];
+// To samo dla listy okazji z listy życzeń (patrz computeWishlistDeals()) — żeby strzałki
+// Poprzednia/Następna na karcie pozycji chodziły po tym rankingu, a nie po ostatniej liście.
+let WISHLIST_DEALS_CACHE = [];
 function logStep(source, status){
   lookupLog.push({ source, status });
 }
@@ -2356,6 +2359,13 @@ function renderAddForm(main){
           ${['GBP','PLN','EUR','USD'].map(c=>`<option value="${c}" ${(l.purchase_currency||'GBP')===c?'selected':''}>${c}</option>`).join('')}
         </select>
       </div>
+      <label>Cena docelowa <span class="meta" style="font-weight:400;">(opcjonalnie — alert, gdy rynek zejdzie do tej ceny)</span></label>
+      <div class="row">
+        <input id="f-target-price" value="${escapeHtml(l.target_price != null ? l.target_price : '')}" placeholder="np. 40" inputmode="decimal" oninput="syncDraftField('target_price', this.value)">
+        <select id="f-target-currency" style="flex:0 0 90px;" onchange="syncDraftField('target_currency', this.value)">
+          ${['GBP','PLN','EUR','USD'].map(c=>`<option value="${c}" ${(l.target_currency||'GBP')===c?'selected':''}>${c}</option>`).join('')}
+        </select>
+      </div>
       <label>Kraj zakupu <span class="meta" style="font-weight:400;">(opcjonalnie)</span></label>
       <select id="f-purchase-country" onchange="syncDraftField('purchase_country', this.value)">
         <option value="">— nie podano —</option>
@@ -2771,6 +2781,10 @@ async function saveItem(allowDuplicate){
   // co potem fałszywie "zapamiętywało" ostatnio wybraną walutę jako domyślną przy kolejnym
   // otwarciu formularza tej pozycji, mimo że ceny nigdy nie wpisano.
   const purchasePrice = parseFloat(document.getElementById('f-purchase-price').value) || null;
+  // Cena docelowa — ta sama zasada co przy purchase_currency wyżej: bez wpisanej ceny
+  // zerujemy też walutę, żeby formularz nie "zapamiętywał" przypadkowo wybranej waluty
+  // przy pozycji, której progu nigdy nie ustawiono.
+  const targetPrice = parseFloat(document.getElementById('f-target-price').value) || null;
   const payload = {
     barcode: (barcodeEl ? barcodeEl.value.trim() : l.barcode) || null,
     index_number: (indexEl ? indexEl.value.trim() : '') || null,
@@ -2783,6 +2797,8 @@ async function saveItem(allowDuplicate){
     year: parseInt(document.getElementById('f-year').value) || null,
     purchase_price: purchasePrice,
     purchase_currency: purchasePrice != null ? (document.getElementById('f-purchase-currency').value || 'GBP') : null,
+    target_price: targetPrice,
+    target_currency: targetPrice != null ? (document.getElementById('f-target-currency').value || 'GBP') : null,
     purchase_country: document.getElementById('f-purchase-country').value || null,
     is_gift: document.getElementById('f-is-gift').checked,
     discogs_release_id: l.discogs_release_id || null,
@@ -2812,6 +2828,9 @@ async function saveItem(allowDuplicate){
   // karcie pozycji były z podobnego okresu, zamiast pokazywać starą wycenę sprzed dodania ceny.
   const purchasePriceChanged = payload.purchase_price != null &&
     (l.purchase_price === undefined || l.purchase_price === null || l.purchase_price === '' || Number(l.purchase_price) !== payload.purchase_price);
+  // KAŻDA nowo dodana pozycja dostaje wycenę od razu, bez czekania na nocny cron — przy
+  // liście życzeń to cały sens funkcji ("ile to dziś kosztuje?"), a przy kolekcji daje
+  // punkt odniesienia dla minimum (market_price_min) od pierwszego dnia.
   const { data, error } = l.editingId
     ? await sb.from('items').update(payload).eq('id', l.editingId).select('id').single()
     : await sb.from('items').insert(payload).select('id').single();
@@ -2840,7 +2859,7 @@ async function saveItem(allowDuplicate){
   }
   // Bez await — appka nie ma czekać na CEX/eBay, żeby zamknąć formularz; checkMarketPriceNow()
   // sama dogra wynik i odświeży kartę pozycji, jeśli w międzyczasie nie zeszliśmy z niej gdzie indziej.
-  if (purchasePriceChanged && savedId) checkMarketPriceNow(savedId);
+  if ((!wasEditing || purchasePriceChanged) && savedId) checkMarketPriceNow(savedId, { quiet: !wasEditing });
 }
 
 // ---------------- KOLEKCJA TAB ----------------
@@ -3043,12 +3062,20 @@ function renderList(main){
                 <div class="row-col row-col-type">${t('col_type')}</div>
                 <div class="row-col row-col-format">${t('col_format')}</div>
                 <div class="row-col row-col-year">${t('col_year')}</div>
-                <div class="row-col row-col-status">${t('col_status')}</div>
+                <div class="row-col row-col-status">${state.listView === 'wishlist' ? 'Cena' : t('col_status')}</div>
               </div>
               ${filtered.map((i,idx)=>{
                 const loan = activeLoanFor(i.id);
                 const checked = state.selectedIds.includes(i.id);
-                const statusCell = loan
+                // Na liście życzeń kolumna statusu ("Dostępne"/"Wypożyczone") nic nie znaczy —
+                // tej pozycji jeszcze nie masz. Zamiast niej leci sygnał cenowy: aktualna
+                // wycena z 🎯/🔥, gdy to dobry moment na zakup (patrz priceSignal()).
+                const signal = i.status === 'wishlist' ? priceSignal(i) : null;
+                const statusCell = i.status === 'wishlist'
+                  ? (signal
+                      ? `<span class="badge ${signal.tone}" title="${escapeHtml(signal.text)}">${signal.label}</span>`
+                      : `<span class="meta">brak wyceny</span>`)
+                  : loan
                   ? `<span class="badge ${isOverdue(loan)?'danger':'warn'}">${loan.direction==='in'?'Pożyczone od':'Wypożyczone'}: ${escapeHtml(loan.borrower_name)}</span>`
                   : i.watched ? `<span class="badge ok">${CONSUMED_LABELS[i.type]}</span>`
                   : `<span class="badge ok">${t('available')}</span>`;
@@ -3065,6 +3092,7 @@ function renderList(main){
                     <div class="name">${escapeHtml(i.title)}</div>
                     <div class="meta">${escapeHtml(i.creator||'—')}${i.format?' · '+escapeHtml(i.format):''}${i.year?' · '+i.year:''}${i.rating?' · '+starsHtml(i.rating):''}</div>
                     ${loan ? `<div class="row-col-status-mobile" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;"><span class="badge ${isOverdue(loan)?'danger':'warn'}">${loan.direction==='in'?'od':'u'}: ${escapeHtml(loan.borrower_name)}</span><span class="badge accent">${isOverdue(loan)?loanDaysOverdue(loan)+'d po terminie':loanDaysLeft(loan)+'d do zwrotu'}</span></div>` : ''}
+                    ${signal ? `<div class="row-col-status-mobile" style="margin-top:6px;"><span class="badge ${signal.tone}">${signal.label}</span>${i.target_price != null ? `<span class="badge accent" style="margin-left:6px;">cel: ${i.target_price} ${i.target_currency||'GBP'}</span>` : ''}</div>` : ''}
                   </div>
                   <div class="row-col row-col-type"><span class="badge accent">${TYPE_LABELS[i.type]}</span></div>
                   <div class="row-col row-col-format mono">${i.format ? escapeHtml(i.format) : '—'}</div>
@@ -3634,6 +3662,72 @@ function bestMarketPrice(item){
   return null;
 }
 
+// --- Najniższa widziana cena + sygnał "dobry moment na zakup" (lista życzeń) ---
+// item.market_price_min to {"GBP":{value,at}, "EUR":{...}} — minimum pamiętane osobno dla
+// każdej waluty, bo CEX liczy w GBP, eBay (EBAY_DE) w EUR, a Discogs w walucie wydania;
+// wspólne minimum wymagałoby kursu z dnia każdego sprawdzenia, którego nie zapisujemy.
+// Zwraca nowy obiekt, gdy ta wycena jest najniższa dotąd (albo pierwsza w tej walucie),
+// inaczej null — czyli "nie ma czego zapisywać".
+// UWAGA: ta sama logika stoi w nextPriceMinServer() w cf-worker/worker.js (cykliczne
+// odświeżanie w tle działa bez przeglądarki) — trzymaj obie kopie zsynchronizowane.
+function nextPriceMin(item, best, nowIso){
+  if (!best || best.value == null || !best.currency) return null;
+  const min = item.market_price_min || {};
+  const prev = min[best.currency];
+  if (prev && prev.value != null && best.value >= prev.value) return null;
+  return { ...min, [best.currency]: { value: best.value, at: nowIso } };
+}
+
+function priceMinFor(item, currency){
+  const entry = (item.market_price_min || {})[currency];
+  return entry && entry.value != null ? entry : null;
+}
+
+// Jedno zdanie "czy to dobry moment kupić", używane na liście życzeń, na karcie pozycji
+// i w statystykach. Kolejność ma znaczenie — wpisany przez Ciebie próg bije automatyczne
+// minimum, bo to Ty zdecydowałeś, jaka cena jest dobra. Trzy tony (= klasy .badge):
+//   ok     — próg osiągnięty (🎯) albo nowe/równe minimum wszech czasów (🔥) = kupuj
+//   accent — pierwsza wycena w tej walucie: nie ma jeszcze historii, z czym porównać,
+//            więc celowo NIE udajemy, że to okazja
+//   warn   — ile procent powyżej najniższej widzianej ceny jesteśmy teraz = czekaj
+// null = nie ma jeszcze żadnej wyceny, więc nie ma o czym mówić.
+const PRICE_SIGNAL_VERDICTS = { ok: 'Kupuj', accent: 'Pierwsza wycena', warn: 'Czekaj' };
+function priceSignal(item){
+  const best = bestMarketPrice(item);
+  if (!best) return null;
+  const priceText = `${best.value} ${best.currency}`;
+  if (item.target_price != null && (item.target_currency || 'GBP') === best.currency && best.value <= item.target_price){
+    return { tone: 'ok', pct: 0, label: `🎯 ${priceText}`, text: `Cena docelowa osiągnięta — ${priceText} (próg: ${item.target_price} ${best.currency})` };
+  }
+  const min = priceMinFor(item, best.currency);
+  if (!min){
+    return { tone: 'accent', pct: 0, label: priceText, text: `${priceText} — pierwsza wycena, brak jeszcze historii do porównania` };
+  }
+  if (best.value <= min.value){
+    return { tone: 'ok', pct: 0, label: `🔥 ${priceText}`, text: `Najniżej dotąd — ${priceText}` };
+  }
+  const pct = min.value > 0 ? ((best.value - min.value) / min.value) * 100 : 0;
+  const minDate = min.at ? new Date(min.at).toLocaleDateString('pl-PL', { day: '2-digit', month: '2-digit', year: 'numeric' }) : null;
+  return {
+    tone: 'warn',
+    pct,
+    label: `${priceText} (+${pct.toFixed(0)}%)`,
+    text: `${priceText} — ${pct.toFixed(0)}% powyżej minimum ${min.value} ${best.currency}${minDate ? ` z ${minDate}` : ''}`
+  };
+}
+
+// Okazje z listy życzeń do Ustawień → Statystyki: najpierw osiągnięte progi i nowe
+// minima, potem reszta posortowana od najbliższej minimum. Pozycje bez żadnej wyceny
+// wypadają — nie ma na czym oprzeć sygnału.
+function computeWishlistDeals(){
+  const TONE_RANK = { ok: 0, accent: 1, warn: 2 };
+  return state.items
+    .filter(i => i.status === 'wishlist')
+    .map(i => ({ id: i.id, title: i.title, signal: priceSignal(i) }))
+    .filter(r => r.signal)
+    .sort((a, b) => TONE_RANK[a.signal.tone] - TONE_RANK[b.signal.tone] || a.signal.pct - b.signal.pct || a.title.localeCompare(b.title, 'pl'));
+}
+
 // Zaawansowane statystyki cenowe (Ustawienia → Statystyki, sekcja "Wycena portfela") —
 // porównuje cenę zakupu z ostatnią wyceną rynkową jak notowania giełdowe: procentowa
 // zmiana, zielono/czerwono, ▲/▼. Obie ceny przeliczamy na GBP (patrz convertToGBP()),
@@ -3719,36 +3813,57 @@ function marketPriceHtml(item){
   const updated = item.market_price_updated_at
     ? new Date(item.market_price_updated_at).toLocaleString('pl-PL', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
     : null;
+  // Najniższa widziana cena — osobny wiersz na walutę, bo tak jest trzymana w bazie
+  // (patrz nextPriceMin()). Dzięki niej widać, czy dzisiejsza cena to okazja, czy
+  // po prostu zwykły poziom dla tej pozycji.
+  const minRows = Object.entries(item.market_price_min || {})
+    .filter(([, m]) => m && m.value != null)
+    .map(([currency, m]) => {
+      const at = m.at ? new Date(m.at).toLocaleDateString('pl-PL', { day: '2-digit', month: '2-digit', year: 'numeric' }) : null;
+      return `<div class="record-row"><dt>Najniżej dotąd</dt><dd>${m.value} ${currency}${at ? ` <span class="meta">(${at})</span>` : ''}</dd></div>`;
+    }).join('');
+  const signal = priceSignal(item);
   return `
     <div class="section-title" style="margin-top:4px;">Wycena</div>
     <dl class="record-fields">
       ${item.purchase_price != null ? `<div class="record-row"><dt>Cena zakupu</dt><dd>${item.purchase_price} ${item.purchase_currency||'GBP'}</dd></div>` : ''}
       ${item.purchase_country ? `<div class="record-row"><dt>Kraj zakupu</dt><dd>${escapeHtml(item.purchase_country)}</dd></div>` : ''}
       ${item.is_gift ? `<div class="record-row"><dt>Prezent</dt><dd>🎁 Tak</dd></div>` : ''}
+      ${item.target_price != null ? `<div class="record-row"><dt>Cena docelowa</dt><dd>${item.target_price} ${item.target_currency||'GBP'}</dd></div>` : ''}
       ${rows || `<div class="record-row"><dt>Cena po aktualizacji</dt><dd class="meta">${updated ? 'Nie znaleziono w CEX/eBay' : 'Jeszcze nie sprawdzano'}</dd></div>`}
+      ${minRows}
     </dl>
+    ${signal ? `<div class="meta" style="margin-bottom:8px;"><span class="badge ${signal.tone}">${PRICE_SIGNAL_VERDICTS[signal.tone]}</span> ${escapeHtml(signal.text)}</div>` : ''}
     <div class="meta" style="margin-bottom:10px;">${updated ? 'Ostatnia aktualizacja: ' + updated : 'Ceny CEX/eBay same się doszukają co jakiś czas w tle — możesz też sprawdzić od razu.'}</div>
     ${marketPriceButtonHtml(item)}
   `;
 }
 
-// Przycisk "Sprawdź cenę teraz" pokazuje po lewej ostatnią wycenę rynkową (na zielono ze
-// strzałką w górę, jeśli poszła w górę względem ceny zakupu, na czerwono ze strzałką w dół,
-// jeśli spadła — jak na giełdzie), a po prawej stałą cenę zakupu. Kolor/strzałkę pokazujemy
-// tylko wtedy, gdy obie ceny są w tej samej walucie — inaczej porównanie byłoby mylące
-// (w projekcie nie ma API kursów walut, patrz komentarz przy market_prices w schema.sql).
+// Przycisk "Sprawdź cenę teraz" pokazuje po lewej ostatnią wycenę rynkową ze strzałką
+// i kolorem względem ceny odniesienia, a po prawej samą cenę odniesienia. Odniesienie
+// zależy od tego, po której stronie jesteś:
+//   kolekcja      — cena zakupu; w górę = zielone ▲ (pozycja zyskała), jak na giełdzie
+//   lista życzeń  — cena docelowa; w DÓŁ = zielone ▼ (bliżej zakupu), odwrotnie niż wyżej,
+//                   bo przy kupowaniu dobra wiadomość to tania pozycja, nie droga
+// Kolor/strzałkę pokazujemy tylko wtedy, gdy obie ceny są w tej samej walucie — inaczej
+// porównanie byłoby mylące (w projekcie nie ma API kursów walut, patrz komentarz przy
+// market_prices w schema.sql).
 function marketPriceButtonHtml(item){
   const best = bestMarketPrice(item);
+  const buying = item.status === 'wishlist';
+  const refPrice = buying ? item.target_price : item.purchase_price;
+  const refCurrency = (buying ? item.target_currency : item.purchase_currency) || 'GBP';
   let leftHtml = '';
   if (best){
     let arrow = '', color = '';
-    if (item.purchase_price != null && item.purchase_currency === best.currency){
-      if (best.value > item.purchase_price){ arrow = '▲'; color = 'var(--ok)'; }
-      else if (best.value < item.purchase_price){ arrow = '▼'; color = 'var(--danger)'; }
+    if (refPrice != null && refCurrency === best.currency && best.value !== refPrice){
+      const up = best.value > refPrice;
+      arrow = up ? '▲' : '▼';
+      color = (up !== buying) ? 'var(--ok)' : 'var(--danger)';
     }
     leftHtml = `<span class="btn-price-left"${color?` style="color:${color};"`:''}>${arrow ? `<span>${arrow}</span>` : ''}<span>${best.value} ${best.currency}</span></span>`;
   }
-  const rightHtml = item.purchase_price != null ? `<span class="btn-price-right">${item.purchase_price} ${item.purchase_currency||'GBP'}</span>` : '';
+  const rightHtml = refPrice != null ? `<span class="btn-price-right">${refPrice} ${refCurrency}</span>` : '';
   return `<button class="btn secondary btn-with-price" style="margin-bottom:10px;" onclick="checkMarketPriceNow('${item.id}')" id="market-price-btn-${item.id}">${leftHtml}<span>Sprawdź cenę teraz</span>${rightHtml}</button>`;
 }
 
@@ -3773,7 +3888,13 @@ async function fetchAndSaveMarketPrice(item){
   const data = await res.json();
   const market_prices = data.results || [];
   const now = new Date().toISOString();
-  const { error } = await sb.from('items').update({ market_prices, market_price_updated_at: now }).eq('id', item.id);
+  // Minimum wszech czasów aktualizujemy tylko wtedy, gdy ta wycena faktycznie je pobiła
+  // (patrz nextPriceMin()) — inaczej zostawiamy kolumnę w spokoju, żeby nie nadpisywać
+  // starego minimum bieżącą, wyższą ceną.
+  const market_price_min = nextPriceMin(item, bestMarketPrice({ market_prices }), now);
+  const payload = { market_prices, market_price_updated_at: now };
+  if (market_price_min) payload.market_price_min = market_price_min;
+  const { error } = await sb.from('items').update(payload).eq('id', item.id);
   if (error) throw new Error(error.message);
   if (market_prices.length){
     await sb.from('price_history').insert({ item_id: item.id, market_prices, checked_at: now });
@@ -3781,42 +3902,68 @@ async function fetchAndSaveMarketPrice(item){
   return market_prices;
 }
 
-async function checkMarketPriceNow(itemId){
+// quiet = sprawdzenie "w tle" tuż po dodaniu pozycji (patrz saveItem()), a nie kliknięcie
+// "Sprawdź cenę teraz". Wtedy milczymy, gdy nic nie znaleziono albo nie ma czego szukać —
+// to nie jest nic, co user właśnie zlecił, a toast przykryłby "Dodano do kolekcji". Samą
+// znalezioną cenę i tak pokazujemy, bo o nią chodzi.
+async function checkMarketPriceNow(itemId, { quiet = false } = {}){
   const item = state.items.find(i=>i.id===itemId);
   if (!item) return;
   const btn = document.getElementById(`market-price-btn-${itemId}`);
   if (btn){ btn.disabled = true; btn.textContent = 'Sprawdzam…'; }
   try {
     const market_prices = await fetchAndSaveMarketPrice(item);
-    if (market_prices === null){ toast('Brak kodu kreskowego i tytułu — nie ma czego szukać'); return; }
+    if (market_prices === null){
+      if (!quiet) toast('Brak kodu kreskowego i tytułu — nie ma czego szukać');
+      return;
+    }
     await loadAll();
-    toast(market_prices.length ? 'Zaktualizowano wycenę' : 'Nie znaleziono wyceny dla tej pozycji w CEX/eBay');
+    if (market_prices.length){
+      const signal = priceSignal(state.items.find(i=>i.id===itemId) || item);
+      toast(quiet && signal ? `Aktualna cena: ${signal.text}` : 'Zaktualizowano wycenę');
+    } else if (!quiet){
+      toast('Nie znaleziono wyceny dla tej pozycji w CEX/eBay');
+    }
     if (state.openItemId === itemId) openItem(itemId);
   } catch(e){
-    toast('Błąd sprawdzania ceny: ' + e.message);
+    if (!quiet) toast('Błąd sprawdzania ceny: ' + e.message);
   }
 }
 
-// "Sprawdź wszystkie aktualne ceny teraz" (widok Dodaj) — hurtowe odświeżenie całej
-// kolekcji od ręki, zamiast czekać na cotygodniowy cron w Workerze. Sekwencyjnie, z małym
+// "Sprawdź wszystkie aktualne ceny teraz" (widok Dodaj) — hurtowe odświeżenie kolekcji
+// I listy życzeń od ręki, zamiast czekać na codzienny cron w Workerze. Sekwencyjnie, z małym
 // odstępem między pozycjami (m.in. limit Discogs ~25 zapytań/min bez klucza). Od razu
 // przenosi do Ustawień i aktualizuje state.items lokalnie po każdej pozycji (bez pełnego
 // loadAll() za każdym razem — przy większej kolekcji byłoby to O(n²) zapytań do Supabase),
 // więc sekcja "Wycena portfela" pokazuje wzrosty/spadki na żywo w trakcie skanowania.
+// Lista życzeń leci PIERWSZA — przy niej cena decyduje o zakupie tu i teraz, więc jeśli
+// coś przerwiesz w połowie (zamknięcie karty, utrata sieci), ma być już sprawdzona.
 async function checkAllMarketPricesNow(){
   if (state.bulkPriceCheckProgress){ toast('Sprawdzanie już trwa…'); return; }
+  const wishlist = state.items.filter(i => i.status === 'wishlist');
   const owned = state.items.filter(i => (i.status||'owned') === 'owned');
-  if (!owned.length){ toast('Kolekcja jest pusta'); return; }
+  const queue = [...wishlist, ...owned];
+  if (!queue.length){ toast('Kolekcja i lista życzeń są puste'); return; }
   await setTab('settings');
-  state.bulkPriceCheckProgress = { checked: 0, total: owned.length };
+  state.bulkPriceCheckProgress = { checked: 0, total: queue.length };
   renderTab();
   let found = 0;
-  for (const item of owned){
+  for (const item of queue){
     try {
       const market_prices = await fetchAndSaveMarketPrice(item);
       if (market_prices){
+        const now = new Date().toISOString();
         const idx = state.items.findIndex(i=>i.id===item.id);
-        if (idx !== -1) state.items[idx] = { ...state.items[idx], market_prices, market_price_updated_at: new Date().toISOString() };
+        // market_price_min przeliczamy lokalnie tą samą funkcją co zapis do bazy, żeby
+        // odznaki "🔥 najniżej dotąd" na liście życzeń były poprawne już w trakcie
+        // sprawdzania, a nie dopiero po końcowym loadAll().
+        const min = nextPriceMin(item, bestMarketPrice({ market_prices }), now);
+        if (idx !== -1) state.items[idx] = {
+          ...state.items[idx],
+          market_prices,
+          market_price_updated_at: now,
+          ...(min ? { market_price_min: min } : {})
+        };
         if (market_prices.length) found++;
       }
     } catch(e){ /* pojedynczy błąd nie przerywa reszty paczki */ }
@@ -3827,7 +3974,8 @@ async function checkAllMarketPricesNow(){
   state.bulkPriceCheckProgress = null;
   await loadAll(); // pełna synchronizacja na koniec, na wszelki wypadek
   const perf = computePortfolioPerformance();
-  toast(`Sprawdzono ${owned.length} pozycji (${found} z wynikiem) — 🟢 ${perf.gainers.length} w górę, 🔴 ${perf.losers.length} w dół`);
+  const deals = computeWishlistDeals().filter(d => d.signal.tone === 'ok').length;
+  toast(`Sprawdzono ${queue.length} pozycji (${found} z wynikiem) — 🟢 ${perf.gainers.length} w górę, 🔴 ${perf.losers.length} w dół${deals ? `, 🎯 ${deals} okazji na liście życzeń` : ''}`);
   if (state.tab === 'settings') renderTab();
 }
 
@@ -4120,6 +4268,8 @@ function editItem(id){
     // w purchase_currency — starsze zapisy mogły tam zostawić "przypadkową" walutę z czasów,
     // gdy formularz zapisywał ją przy każdej edycji, nawet bez wpisanej ceny (patrz saveItem()).
     purchase_currency: item.purchase_price != null ? (item.purchase_currency || 'GBP') : 'GBP',
+    target_price: item.target_price != null ? item.target_price : '',
+    target_currency: item.target_price != null ? (item.target_currency || 'GBP') : 'GBP',
     purchase_country: item.purchase_country || '',
     is_gift: item.is_gift || false,
     discogs_release_id: item.discogs_release_id || null,
@@ -4453,6 +4603,8 @@ function renderSettings(main){
 
   const perf = computePortfolioPerformance();
   PERF_RANKING_CACHE = perf.rows;
+  const wishlistDeals = computeWishlistDeals();
+  WISHLIST_DEALS_CACHE = wishlistDeals;
   const perfChangeAbs = perf.totalMarketGBP - perf.totalPurchaseGBP;
   const perfChangePct = perf.totalPurchaseGBP > 0 ? (perfChangeAbs / perf.totalPurchaseGBP) * 100 : 0;
 
@@ -4555,6 +4707,19 @@ function renderSettings(main){
           <div class="stat-group-label">🔴 Największe spadki</div>
           ${collapsibleRankingHtml(perf.losers, 'perf-losers-extra')}
         ` : ''}
+      ` : ''}
+      ${wishlistDeals.length ? `
+        <div class="stat-group-label">🎯 Lista życzeń — kiedy kupić</div>
+        <div class="card" style="padding:4px 12px;margin-bottom:12px;">
+          ${wishlistDeals.map(d => `<div class="item-row" onclick="openItemFromPerf('${d.id}', WISHLIST_DEALS_CACHE)">
+            <div class="row-title">
+              <div class="name">${escapeHtml(d.title)}</div>
+              <div class="meta">${escapeHtml(d.signal.text)}</div>
+            </div>
+            <span class="badge ${d.signal.tone}" style="white-space:nowrap;">${PRICE_SIGNAL_VERDICTS[d.signal.tone]}</span>
+          </div>`).join('')}
+        </div>
+        <div class="meta" style="margin-bottom:12px;">„Kupuj" = wycena zeszła do Twojej ceny docelowej albo do najniższego poziomu, jaki ta pozycja dotąd miała. Ceny odświeżają się same w tle (codziennie, paczkami) — cena docelowa jest opcjonalna, ustawisz ją w formularzu pozycji.</div>
       ` : ''}
       <div class="stat-group-label">Wypożyczenia</div>
       <div class="stat-grid">
@@ -4804,7 +4969,7 @@ function csvEscape(v){
 }
 
 function exportCsv(){
-  const cols = ['title','original_title','type','creator','publisher','format','year','barcode','index_number','rating','status','watched','purchase_price','purchase_currency','purchase_country','is_gift','notes','personal_notes','created_at'];
+  const cols = ['title','original_title','type','creator','publisher','format','year','barcode','index_number','rating','status','watched','purchase_price','purchase_currency','purchase_country','is_gift','target_price','target_currency','notes','personal_notes','created_at'];
   const header = ['Tytuł','Tytuł oryginału','Rodzaj','Autor/Reżyser/Artysta','Wydawnictwo','Format','Rok','Kod kreskowy','Indeks','Ocena','Status','Obejrzane','Cena zakupu','Waluta','Kraj zakupu','Prezent','Opis','Notatki','Data dodania'];
   const cellValue = (item, col) => {
     if (col === 'type') return TYPE_LABELS[item.type] || item.type;

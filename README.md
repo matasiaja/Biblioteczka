@@ -31,8 +31,8 @@ niezależnie od hostingu samej strony.
 
 ## Wyceny rynkowe
 Każda pozycja może mieć ręcznie wpisaną cenę zakupu oraz automatycznie sprawdzaną wycenę
-rynkową z dwóch źródeł (przycisk "Sprawdź cenę teraz" na karcie pozycji, plus cykliczne
-odświeżanie w tle — patrz niżej):
+rynkową z dwóch źródeł (przycisk "Sprawdź cenę teraz" na karcie pozycji, sprawdzenie od razu
+po dodaniu pozycji, plus cykliczne odświeżanie w tle — patrz niżej):
 - **CEX** (webuy.com) — po kodzie kreskowym, bez klucza. Ceny w GBP.
 - **Discogs** (tylko muzyka) — oficjalne, darmowe API (`marketplace/stats`, bez klucza,
   tylko nagłówek User-Agent), najniższa aktualna cena ofertowa + liczba ofert dla
@@ -70,12 +70,39 @@ jawny adres co w `index.html`, nie trzeba go dodawać jako sekret.)
 
 Po ustawieniu sekretów: `npx wrangler deploy` w `cf-worker/`. Harmonogram (`[triggers]`
 w `wrangler.toml`) uruchamia się sam po wdrożeniu — domyślnie codziennie o 3:00 UTC,
-paczkami po 30 pozycji (patrz `PRICE_REFRESH_BATCH_SIZE` w `worker.js`), więc pełne
-odświeżenie całej kolekcji zajmuje z grubsza tydzień.
+paczkami po 30 pozycji z kolekcji plus 15 z listy życzeń (patrz `PRICE_REFRESH_BATCH_SIZE`
+i `WISHLIST_REFRESH_BATCH_SIZE` w `worker.js`), więc pełne odświeżenie całej kolekcji zajmuje
+z grubsza tydzień, a listy życzeń — dzień lub dwa.
 
-Migracja bazy (nowe kolumny `purchase_price`/`market_prices`/tabela `price_history`)
-jest w `schema.sql` — trzeba ją uruchomić ręcznie w Supabase SQL Editorze, jeśli baza
+Migracje bazy (kolumny `purchase_price`/`market_prices`/`target_price`/`market_price_min`
+i tabela `price_history`) są w `schema.sql` — trzeba ją uruchomić ręcznie w Supabase SQL Editorze, jeśli baza
 już istnieje.
+
+## Śledzenie cen na liście życzeń
+Pozycje z listy życzeń (te, których jeszcze nie masz) mają tę samą wycenę co kolekcja, tylko
+odwróconą: tu dobra wiadomość to **spadek** ceny, nie wzrost. Żeby było widać, kiedy warto
+kupić:
+- Każda **nowo dodana** pozycja dostaje wycenę od razu po zapisaniu, bez czekania na nocny
+  cron (`checkMarketPriceNow()` wołane z `saveItem()` w `index.html`).
+- **Cena docelowa** (`target_price`/`target_currency`, pole w formularzu pozycji, opcjonalne)
+  — próg "kupię za tyle albo taniej". Po jego osiągnięciu pozycja dostaje odznakę 🎯.
+- **Najniższa widziana cena** (`market_price_min`) — appka sama pamięta minimum wszech czasów,
+  osobno dla każdej waluty (CEX liczy w GBP, eBay w EUR, Discogs w walucie wydania, a kursu
+  z dnia każdego sprawdzenia nie zapisujemy). Nowe minimum = odznaka 🔥; wyżej = o ile procent
+  powyżej minimum jesteś teraz. Pełna historia sprawdzeń siedzi i tak w `price_history`, więc
+  `market_price_min` to tylko zdenormalizowany skrót, który w razie potrzeby można z niej
+  przeliczyć od zera.
+- Sygnał ("Kupuj" / "Pierwsza wycena" / "Czekaj", `priceSignal()` w `index.html`) widać
+  w kolumnie "Cena" na liście życzeń, na karcie pozycji i w Ustawieniach → Statystyki →
+  "🎯 Lista życzeń — kiedy kupić".
+- Lista życzeń ma **własną, codzienną paczkę** odświeżania w Workerze
+  (`WISHLIST_REFRESH_BATCH_SIZE`, domyślnie 15 pozycji, lecąca przed kolejką kolekcji) —
+  przy pozycji, której jeszcze nie masz, cena decyduje teraz, więc nie może czekać tygodnia
+  na swoją kolej w ogólnym cyklu.
+- Cotygodniowy raport mailowy ma osobną sekcję "🎯 Lista życzeń — kiedy kupić".
+
+Migracja bazy (`target_price`, `target_currency`, `market_price_min`) jest na końcu
+`schema.sql` — do uruchomienia ręcznie w Supabase SQL Editorze.
 
 **Łączna wartość kolekcji** (Ustawienia → Statystyki) sumuje ceny zakupu przeliczone na
 GBP przez [Frankfurter](https://frankfurter.dev) (darmowe, bez klucza, kursy referencyjne
@@ -86,7 +113,8 @@ w sumie (i policzone osobno jako "pominięte" w opisie statystyki).
 ## Cotygodniowy raport mailowy
 Co poniedziałek o 8:00 UTC (`sendWeeklyReportEmail()` w `worker.js`, drugi cron obok
 codziennego odświeżania cen) leci e-mail z pełną listą wzrostów/spadków (cena zakupu vs
-ostatnia sprawdzona wycena rynkowa, ta sama logika co "Wycena portfela" w Ustawieniach) —
+ostatnia sprawdzona wycena rynkowa, ta sama logika co "Wycena portfela" w Ustawieniach)
+oraz z sekcją "🎯 Lista życzeń — kiedy kupić" —
 przez [Resend](https://resend.com) (darmowe, bez własnej domeny, wysyłka z
 `onboarding@resend.dev`).
 

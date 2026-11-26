@@ -351,3 +351,73 @@ alter table items add column if not exists is_gift boolean not null default fals
 -- bez ponownego wyszukiwania wydania po kodzie kreskowym.
 -- ============================================
 alter table items add column if not exists discogs_release_id bigint;
+
+-- ============================================
+-- MIGRACJA: śledzenie cen na liście życzeń (uruchom ręcznie w SQL Editorze, jeśli baza
+-- już istnieje)
+--
+-- target_price/target_currency — próg "kupię za tyle albo taniej", wpisywany ręcznie
+-- w formularzu pozycji. Pozycja z osiągniętym progiem dostaje na liście życzeń odznakę
+-- 🎯 i wchodzi do cotygodniowego raportu mailowego (patrz sendWeeklyReportEmail()
+-- w cf-worker/worker.js).
+--
+-- market_price_min — najniższa wycena rynkowa widziana DOTĄD, pamiętana osobno dla każdej
+-- waluty: {"GBP":{"value":12.5,"at":"2026-11-26T03:00:00Z"},"EUR":{...}}. Podział po
+-- walucie, bo CEX podaje ceny w GBP, eBay (EBAY_DE) w EUR, a Discogs w walucie wydania —
+-- porównywanie minimum przez przelicznik kursowy, którego wtedy nie znamy, dawałoby
+-- mylące "nowe minimum" przy samej zmianie kursu. Wyliczane z bestMarketPrice() przy
+-- każdym sprawdzeniu ceny, i tak samo po stronie Workera (patrz nextPriceMin()
+-- w index.html i nextPriceMinServer() w cf-worker/worker.js).
+--
+-- Cała historia sprawdzeń siedzi i tak w price_history — market_price_min jest tylko
+-- zdenormalizowanym skrótem, żeby lista życzeń nie musiała wczytywać historii, więc
+-- w razie potrzeby można go przeliczyć od zera z price_history.
+-- ============================================
+alter table items add column if not exists target_price numeric;
+alter table items add column if not exists target_currency text;
+alter table items add column if not exists market_price_min jsonb;
+
+-- ============================================
+-- MIGRACJA (jednorazowa, opcjonalna): wyliczenie market_price_min z dotychczasowej
+-- historii w price_history, żeby "najniżej dotąd" działało od pierwszego dnia zamiast
+-- budować się od zera przez kolejne miesiące sprawdzeń.
+--
+-- Ta sama kolejność źródeł co bestMarketPrice() w index.html (CEX → Discogs → eBay),
+-- minimum osobno dla każdej waluty, a przy remisie najwcześniejsza data. Aktualizuje
+-- tylko wiersze, które jeszcze nie mają minimum, więc jest bezpieczna do powtórzenia.
+-- ============================================
+with checks as (
+  select ph.item_id, ph.checked_at,
+    (select jsonb_build_object('value', (p->>'sellPrice')::numeric, 'currency', p->>'currency')
+       from jsonb_array_elements(ph.market_prices) p
+      where p->>'source' = 'CEX' and p->>'sellPrice' is not null limit 1) as cex,
+    (select jsonb_build_object('value', (p->>'lowestPrice')::numeric, 'currency', p->>'currency')
+       from jsonb_array_elements(ph.market_prices) p
+      where p->>'source' = 'Discogs' and p->>'lowestPrice' is not null limit 1) as discogs,
+    (select jsonb_build_object('value', (p->>'median')::numeric, 'currency', p->>'currency')
+       from jsonb_array_elements(ph.market_prices) p
+      where p->>'source' = 'eBay' and p->>'median' is not null limit 1) as ebay
+  from price_history ph
+  where jsonb_typeof(ph.market_prices) = 'array'
+),
+flat as (
+  select item_id, checked_at,
+         coalesce(cex, discogs, ebay)->>'currency' as currency,
+         (coalesce(cex, discogs, ebay)->>'value')::numeric as value
+  from checks
+  where coalesce(cex, discogs, ebay) is not null
+),
+mins as (
+  select distinct on (item_id, currency) item_id, currency, value, checked_at
+  from flat order by item_id, currency, value asc, checked_at asc
+),
+agg as (
+  select item_id,
+         jsonb_object_agg(currency, jsonb_build_object('value', value, 'at', checked_at)) as m
+  from mins group by item_id
+)
+update items i
+   set market_price_min = agg.m
+  from agg
+ where agg.item_id = i.id
+   and i.market_price_min is null;

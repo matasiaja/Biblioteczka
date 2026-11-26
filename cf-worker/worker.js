@@ -258,6 +258,25 @@ async function handleMarketPrice(url, env) {
 // przekroczenia czasu wykonania Workera albo limitów CEX/eBay w jednym uruchomieniu.
 const PRICE_REFRESH_BATCH_SIZE = 30;
 
+// Lista życzeń ma osobną, mniejszą paczkę odświeżaną CODZIENNIE, przed kolejką kolekcji:
+// przy pozycji, której jeszcze nie masz, cena decyduje o zakupie teraz, więc nie może
+// czekać tygodnia na swoją kolej w ogólnym cyklu. Przy liście życzeń rzędu kilkudziesięciu
+// pozycji daje to odświeżenie każdej co 1–2 dni.
+const WISHLIST_REFRESH_BATCH_SIZE = 15;
+
+// Minimum wszech czasów — osobno dla każdej waluty, bo CEX liczy w GBP, eBay (EBAY_DE)
+// w EUR, a Discogs w walucie wydania (patrz komentarz przy market_price_min w schema.sql).
+// Zwraca nowy obiekt tylko wtedy, gdy ta wycena pobiła dotychczasowe minimum, inaczej null.
+// UWAGA: bliźniak nextPriceMin() w index.html (ręczne "Sprawdź cenę teraz" działa bez
+// Workera) — trzymaj obie kopie zsynchronizowane, tak jak bestMarketPrice*().
+function nextPriceMinServer(item, best, nowIso) {
+  if (!best || best.value == null || !best.currency) return null;
+  const min = item.market_price_min || {};
+  const prev = min[best.currency];
+  if (prev && prev.value != null && best.value >= prev.value) return null;
+  return { ...min, [best.currency]: { value: best.value, at: nowIso } };
+}
+
 async function refreshMarketPrices(env) {
   const supaUrl = env.SUPABASE_URL;
   const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY;
@@ -266,14 +285,23 @@ async function refreshMarketPrices(env) {
     return;
   }
   const headers = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}`, 'Content-Type': 'application/json' };
-  const selectUrl = `${supaUrl}/rest/v1/items?select=id,barcode,title,original_title,creator,type,status,discogs_release_id`
-    + `&status=eq.owned&order=market_price_updated_at.asc.nullsfirst&limit=${PRICE_REFRESH_BATCH_SIZE}`;
-  const itemsRes = await fetch(selectUrl, { headers });
-  const items = await itemsRes.json();
-  if (!Array.isArray(items)) {
-    console.log('nieoczekiwana odpowiedź Supabase przy odświeżaniu cen', items);
+  const columns = 'id,barcode,title,original_title,creator,type,status,discogs_release_id,market_price_min';
+  const batchUrl = (status, limit) => `${supaUrl}/rest/v1/items?select=${columns}`
+    + `&status=eq.${status}&order=market_price_updated_at.asc.nullsfirst&limit=${limit}`;
+  // Dwa osobne zapytania zamiast jednego `status=in.(owned,wishlist)` — inaczej pozycje
+  // z listy życzeń konkurowałyby o te same 30 slotów z resztą kolekcji i przy większej
+  // kolekcji odświeżałyby się równie rzadko, czyli dokładnie tego, czego nie chcemy.
+  const [wishlistRes, ownedRes] = await Promise.all([
+    fetch(batchUrl('wishlist', WISHLIST_REFRESH_BATCH_SIZE), { headers }),
+    fetch(batchUrl('owned', PRICE_REFRESH_BATCH_SIZE), { headers })
+  ]);
+  const wishlist = await wishlistRes.json();
+  const owned = await ownedRes.json();
+  if (!Array.isArray(wishlist) || !Array.isArray(owned)) {
+    console.log('nieoczekiwana odpowiedź Supabase przy odświeżaniu cen', wishlist, owned);
     return;
   }
+  const items = [...wishlist, ...owned];
   for (const item of items) {
     const results = [];
     if (item.barcode && ['movie', 'music', 'videogame'].includes(item.type)) {
@@ -292,10 +320,17 @@ async function refreshMarketPrices(env) {
       if (r.found) results.push(r);
     }
     const now = new Date().toISOString();
+    const priceMin = nextPriceMinServer(item, bestMarketPriceServer({ market_prices: results }), now);
     await fetch(`${supaUrl}/rest/v1/items?id=eq.${item.id}`, {
       method: 'PATCH',
       headers,
-      body: JSON.stringify({ market_prices: results, market_price_updated_at: now })
+      body: JSON.stringify({
+        market_prices: results,
+        market_price_updated_at: now,
+        // Minimum nadpisujemy tylko, gdy faktycznie spadło — PATCH bez tego pola zostawia
+        // w bazie poprzednią wartość, czego tu właśnie chcemy.
+        ...(priceMin ? { market_price_min: priceMin } : {})
+      })
     });
     if (results.length) {
       await fetch(`${supaUrl}/rest/v1/price_history`, {
@@ -369,6 +404,38 @@ function perfRowHtmlServer(r) {
   </tr>`;
 }
 
+// Sygnał "kiedy kupić" dla listy życzeń — bliźniak priceSignal() w index.html (ta sama
+// kolejność: wpisana cena docelowa bije automatyczne minimum). Zwraca null, gdy pozycja
+// nie ma jeszcze żadnej wyceny, więc nie ma o czym pisać w mailu.
+function wishlistSignalServer(item) {
+  const best = bestMarketPriceServer(item);
+  if (!best) return null;
+  const priceText = `${best.value} ${best.currency}`;
+  if (item.target_price != null && (item.target_currency || 'GBP') === best.currency && best.value <= item.target_price) {
+    return { rank: 0, buy: true, price: priceText, why: `cena docelowa ${item.target_price} ${best.currency} osiągnięta` };
+  }
+  const min = (item.market_price_min || {})[best.currency];
+  // Pierwsza wycena w tej walucie — nie ma z czym porównać, więc nie liczymy jej jako
+  // okazji (tak samo jak ton 'accent' w priceSignal() w index.html).
+  if (!min || min.value == null) {
+    return { rank: 1, buy: false, price: priceText, why: 'pierwsza wycena, brak historii do porównania' };
+  }
+  if (best.value <= min.value) {
+    return { rank: 0, buy: true, price: priceText, why: 'najniżej dotąd' };
+  }
+  const pct = min.value > 0 ? ((best.value - min.value) / min.value) * 100 : 0;
+  return { rank: 2, buy: false, price: priceText, why: `${pct.toFixed(0)}% powyżej minimum ${min.value} ${best.currency}`, pct };
+}
+
+function wishlistRowHtmlServer(r) {
+  const color = r.signal.buy ? '#16875A' : '#6B7280';
+  return `<tr>
+    <td style="padding:6px 10px;border-bottom:1px solid #333844;">${escapeHtmlServer(r.title)}</td>
+    <td style="padding:6px 10px;border-bottom:1px solid #333844;white-space:nowrap;font-weight:700;">${escapeHtmlServer(r.signal.price)}</td>
+    <td style="padding:6px 10px;border-bottom:1px solid #333844;color:${color};">${escapeHtmlServer(r.signal.why)}</td>
+  </tr>`;
+}
+
 async function sendWeeklyReportEmail(env) {
   const supaUrl = env.SUPABASE_URL;
   const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY;
@@ -381,15 +448,22 @@ async function sendWeeklyReportEmail(env) {
     return { sent: false, reason: 'RESEND_API_KEY/REPORT_EMAIL_TO not configured' };
   }
   const headers = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` };
-  const itemsRes = await fetch(
-    `${supaUrl}/rest/v1/items?select=title,purchase_price,purchase_currency,market_prices&status=eq.owned`,
-    { headers }
-  );
+  const [itemsRes, wishlistRes] = await Promise.all([
+    fetch(`${supaUrl}/rest/v1/items?select=title,purchase_price,purchase_currency,market_prices&status=eq.owned`, { headers }),
+    fetch(`${supaUrl}/rest/v1/items?select=title,target_price,target_currency,market_prices,market_price_min&status=eq.wishlist`, { headers })
+  ]);
   const items = await itemsRes.json();
+  const wishlistItems = await wishlistRes.json();
   if (!Array.isArray(items)) {
     console.log('nieoczekiwana odpowiedź Supabase przy raporcie mailowym', items);
     return { sent: false, reason: 'nieoczekiwana odpowiedź Supabase: ' + JSON.stringify(items).slice(0, 300) };
   }
+  // Lista życzeń: najpierw "kupuj", potem reszta od najbliższej swojemu minimum.
+  const wishlistRows = (Array.isArray(wishlistItems) ? wishlistItems : [])
+    .map(i => ({ title: i.title, signal: wishlistSignalServer(i) }))
+    .filter(r => r.signal)
+    .sort((a, b) => a.signal.rank - b.signal.rank || (a.signal.pct || 0) - (b.signal.pct || 0));
+  const wishlistBuys = wishlistRows.filter(r => r.signal.buy);
   const fxRes = await fetch('https://api.frankfurter.dev/v1/latest?base=GBP');
   const fxData = await fxRes.json();
   const rates = fxData.rates || {};
@@ -414,6 +488,11 @@ async function sendWeeklyReportEmail(env) {
       ${perf.gainers.length ? `<table style="width:100%;border-collapse:collapse;font-size:14px;">${perf.gainers.map(perfRowHtmlServer).join('')}</table>` : '<p style="color:#6B7280;">Brak.</p>'}
       <h3 style="color:#D6303F;margin-top:24px;">🔴 Spadki (${perf.losers.length})</h3>
       ${perf.losers.length ? `<table style="width:100%;border-collapse:collapse;font-size:14px;">${perf.losers.map(perfRowHtmlServer).join('')}</table>` : '<p style="color:#6B7280;">Brak.</p>'}
+      ${wishlistRows.length ? `
+        <h3 style="margin-top:28px;">🎯 Lista życzeń — kiedy kupić (${wishlistBuys.length} ${wishlistBuys.length === 1 ? 'okazja' : 'okazji'})</h3>
+        <table style="width:100%;border-collapse:collapse;font-size:14px;">${wishlistRows.map(wishlistRowHtmlServer).join('')}</table>
+        <p style="color:#9AA0AC;font-size:12px;">Na zielono: wycena zeszła do Twojej ceny docelowej albo do najniższego poziomu, jaki ta pozycja dotąd miała.</p>
+      ` : ''}
       <p style="color:#9AA0AC;font-size:12px;margin-top:24px;">Wygenerowano automatycznie przez Biblioteczkę. Ceny liczone wg CEX/Discogs/eBay, przeliczone na GBP wg dzisiejszego kursu (Frankfurter/EBC).</p>
     </div>
   `;
@@ -424,7 +503,7 @@ async function sendWeeklyReportEmail(env) {
     body: JSON.stringify({
       from: env.RESEND_FROM || 'Biblioteczka <onboarding@resend.dev>',
       to: env.REPORT_EMAIL_TO,
-      subject: `📈 Biblioteczka: ${perf.gainers.length} w górę, ${perf.losers.length} w dół — raport tygodniowy`,
+      subject: `📈 Biblioteczka: ${perf.gainers.length} w górę, ${perf.losers.length} w dół${wishlistBuys.length ? `, 🎯 ${wishlistBuys.length} do kupienia` : ''} — raport tygodniowy`,
       html
     })
   });
@@ -435,7 +514,7 @@ async function sendWeeklyReportEmail(env) {
   }
   let id = null;
   try { id = JSON.parse(resendBody).id; } catch (e) { /* nieistotne */ }
-  return { sent: true, to: env.REPORT_EMAIL_TO, id, gainers: perf.gainers.length, losers: perf.losers.length };
+  return { sent: true, to: env.REPORT_EMAIL_TO, id, gainers: perf.gainers.length, losers: perf.losers.length, wishlistBuys: wishlistBuys.length };
 }
 
 export default {
