@@ -3074,7 +3074,7 @@ function renderList(main){
                 const statusCell = i.status === 'wishlist'
                   ? (signal
                       ? `<span class="badge ${signal.tone}" title="${escapeHtml(signal.text)}">${signal.label}</span>`
-                      : `<span class="meta">brak wyceny</span>`)
+                      : (() => { const r = noPriceReason(i); return `<span class="meta" title="${escapeHtml(r.long)}">${r.short}</span>`; })())
                   : loan
                   ? `<span class="badge ${isOverdue(loan)?'danger':'warn'}">${loan.direction==='in'?'Pożyczone od':'Wypożyczone'}: ${escapeHtml(loan.borrower_name)}</span>`
                   : i.watched ? `<span class="badge ok">${CONSUMED_LABELS[i.type]}</span>`
@@ -3716,6 +3716,27 @@ function priceSignal(item){
   };
 }
 
+// Rodzaje, o które w ogóle pytamy CEX — musi zgadzać się z warunkiem w refreshMarketPrices()
+// w cf-worker/worker.js, bo to na jego podstawie tłumaczymy brak wyceny.
+const CEX_TYPES = ['movie', 'music', 'videogame'];
+
+// Dlaczego pozycja nie ma wyceny. Samo "brak wyceny" wygląda jak awaria appki, a to kilka
+// różnych sytuacji — i jedną z nich (brak kodu kreskowego przy filmie/muzyce/grze) możesz
+// naprawić sam, dopisując kod. Odzwierciedla realne warunki zapytań: CEX pytamy wyłącznie
+// po kodzie kreskowym i tylko dla rodzajów z CEX_TYPES, eBay — po tytule.
+function noPriceReason(item){
+  if (!item.market_price_updated_at) return { short: 'nie sprawdzano', long: 'Jeszcze nie sprawdzano' };
+  const cexPossible = CEX_TYPES.includes(item.type);
+  if (!item.barcode){
+    return cexPossible
+      ? { short: 'brak kodu', long: 'eBay nie zwrócił wyniku dla tytułu. CEX szuka tylko po kodzie kreskowym — dopisz kod, żeby i jego zapytać.' }
+      : { short: 'brak po tytule', long: 'eBay nie zwrócił wyniku dla tytułu. CEX pomija ten rodzaj, więc kod kreskowy tu nie pomoże.' };
+  }
+  return cexPossible
+    ? { short: 'brak w CEX/eBay', long: 'Ani CEX (po kodzie), ani eBay (po tytule) nie zwróciły wyniku.' }
+    : { short: 'brak po tytule', long: 'eBay nie zwrócił wyniku dla tytułu. CEX pomija ten rodzaj, więc kod kreskowy tu nie pomoże.' };
+}
+
 // Okazje z listy życzeń do Ustawień → Statystyki: najpierw osiągnięte progi i nowe
 // minima, potem reszta posortowana od najbliższej minimum. Pozycje bez żadnej wyceny
 // wypadają — nie ma na czym oprzeć sygnału.
@@ -3830,7 +3851,7 @@ function marketPriceHtml(item){
       ${item.purchase_country ? `<div class="record-row"><dt>Kraj zakupu</dt><dd>${escapeHtml(item.purchase_country)}</dd></div>` : ''}
       ${item.is_gift ? `<div class="record-row"><dt>Prezent</dt><dd>🎁 Tak</dd></div>` : ''}
       ${item.target_price != null ? `<div class="record-row"><dt>Cena docelowa</dt><dd>${item.target_price} ${item.target_currency||'GBP'}</dd></div>` : ''}
-      ${rows || `<div class="record-row"><dt>Cena po aktualizacji</dt><dd class="meta">${updated ? 'Nie znaleziono w CEX/eBay' : 'Jeszcze nie sprawdzano'}</dd></div>`}
+      ${rows || `<div class="record-row"><dt>Cena po aktualizacji</dt><dd class="meta">${escapeHtml(noPriceReason(item).long)}</dd></div>`}
       ${minRows}
     </dl>
     ${signal ? `<div class="meta" style="margin-bottom:8px;"><span class="badge ${signal.tone}">${PRICE_SIGNAL_VERDICTS[signal.tone]}</span> ${escapeHtml(signal.text)}</div>` : ''}
