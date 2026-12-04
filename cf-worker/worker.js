@@ -517,6 +517,49 @@ async function sendWeeklyReportEmail(env) {
   return { sent: true, to: env.REPORT_EMAIL_TO, id, gainers: perf.gainers.length, losers: perf.losers.length, wishlistBuys: wishlistBuys.length };
 }
 
+// ---------------- Powiadomienia o usunięciu konta eBay ----------------
+// eBay WYŁĄCZA keyset produkcyjny (i wtedy każde pytanie o token wraca jako
+// `invalid_client`, bez słowa o prawdziwej przyczynie), dopóki aplikacja nie wystawi
+// endpointu powiadomień o usunięciu konta użytkownika albo nie dostanie zwolnienia.
+// Biblioteczka nie przechowuje danych użytkowników eBaya — zapisuje wyłącznie zagregowane
+// ceny ofert (mediana, widełki, liczba ofert) — więc nie ma czego kasować i POST tylko
+// potwierdzamy. Endpoint istnieje po to, żeby keyset był włączony.
+//
+// Protokół (patrz developer.ebay.com/marketplace-account-deletion):
+//   GET  ?challenge_code=... → 200 i {"challengeResponse": sha256hex(challenge + token + url)}
+//   POST                     → 200 (samo potwierdzenie odbioru)
+// Kolejność sklejania jest sztywna, a `url` musi być DOKŁADNIE tym adresem wpisanym
+// w panelu eBaya — stąd osobna zmienna zamiast odtwarzania go z request.url, który
+// potrafi różnić się query stringiem czy ukośnikiem na końcu.
+async function handleEbayDeletion(request, url, env) {
+  const token = env.EBAY_DELETION_VERIFICATION_TOKEN;
+  const endpoint = env.EBAY_DELETION_ENDPOINT;
+  if (!token || !endpoint) {
+    console.log('EBAY_DELETION_VERIFICATION_TOKEN/EBAY_DELETION_ENDPOINT nie ustawione');
+    return json({ error: 'deletion endpoint not configured' }, 500);
+  }
+  if (request.method === 'GET') {
+    const challenge = url.searchParams.get('challenge_code');
+    if (!challenge) return json({ error: 'missing challenge_code' }, 400);
+    const digest = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(challenge + token + endpoint)
+    );
+    const challengeResponse = [...new Uint8Array(digest)]
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join('');
+    return json({ challengeResponse });
+  }
+  if (request.method === 'POST') {
+    // Nie mamy danych tego użytkownika (zapisujemy tylko ceny ofert), więc nie ma czego
+    // usuwać — ale eBay wymaga potwierdzenia odbioru, inaczej ponawia i w końcu wyłącza
+    // keyset. Logujemy sam fakt, bez treści, żeby nie trzymać danych osobowych w logach.
+    console.log('Otrzymano powiadomienie o usunięciu konta eBay — brak danych do usunięcia');
+    return new Response(null, { status: 204 });
+  }
+  return json({ error: 'method not allowed' }, 405);
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -533,6 +576,7 @@ export default {
     if (url.pathname.endsWith('/market-price')) return handleMarketPrice(url, env);
     if (url.pathname.endsWith('/fx-rates')) return handleFxRates(url);
     if (url.pathname.endsWith('/discogs-price')) return handleDiscogsPrice(url);
+    if (url.pathname.endsWith('/ebay-deletion')) return handleEbayDeletion(request, url, env);
     // Ręczne wywołanie raportu tygodniowego — do testowania bez czekania do poniedziałku.
     // Wysyła zawsze na REPORT_EMAIL_TO (Twój własny e-mail), więc brak dodatkowej
     // autoryzacji jest tu niegroźny — najwyżej ktoś sprawi, że dostaniesz maila.

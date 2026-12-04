@@ -16,6 +16,13 @@ SUPABASE_URL = "https://alxwzewdsqhaszzcpkga.supabase.co"
 # zweryfikujesz domeny i nie ustawisz sekretu RESEND_FROM.
 REPORT_EMAIL_TO = "mathyus@gmail.com"
 
+# Endpoint powiadomień o usunięciu konta eBay (patrz handleEbayDeletion() w worker.js).
+# Musi być DOKŁADNIE tym adresem, który wpiszesz w panelu eBaya — wchodzi do hasha
+# weryfikacyjnego, więc każda różnica (ukośnik, http/https) psuje walidację. Nie jest
+# tajny, bo to publiczny adres Workera; tajny jest tylko towarzyszący mu
+# EBAY_DELETION_VERIFICATION_TOKEN (wrangler secret put).
+EBAY_DELETION_ENDPOINT = "https://biblioteczka-functions.mathyus-823.workers.dev/ebay-deletion"
+
 # Dwa harmonogramy rozróżniane w scheduled() po event.cron:
 # - codziennie 3:00 UTC — stopniowe odświeżanie wycen (refreshMarketPrices())
 # - poniedziałki 8:00 UTC — cotygodniowy raport mailowy (sendWeeklyReportEmail())

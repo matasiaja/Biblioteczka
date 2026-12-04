@@ -47,6 +47,36 @@ Sprawdzone i odrzucone (wymagają płatnej subskrypcji albo nie mają żadnego p
 API): PriceCharting (gry wideo), BookScouter/AbeBooks (książki), antykwariaty polskie i
 BoardGameGeek (brak API w ogóle — scraping byłby kruchy i prawnie ryzykowny).
 
+### Powiadomienia o usunięciu konta eBay (wymagane!)
+eBay **wyłącza keyset produkcyjny**, dopóki aplikacja nie wystawi endpointu powiadomień
+o usunięciu konta użytkownika albo nie dostanie zwolnienia. Wyłączony keyset objawia się
+wyłącznie jako `invalid_client` przy pobieraniu tokenu — komunikat ani słowem nie zdradza
+prawdziwej przyczyny, więc łatwo tygodniami szukać błędu w kluczach albo w kodzie. Stan
+keysetu widać na stronie **Application Keys** w panelu eBaya.
+
+Endpoint jest już zaimplementowany (`handleEbayDeletion()` w `worker.js`, ścieżka
+`/ebay-deletion`): na GET z `challenge_code` odpowiada SHA-256 ze sklejonych
+`challenge_code + verification_token + endpoint_url`, na POST zwraca 204. Biblioteczka nie
+przechowuje danych użytkowników eBaya (tylko zagregowane ceny ofert), więc nie ma czego
+usuwać — endpoint istnieje po to, żeby keyset był włączony.
+
+Konfiguracja:
+1. Wymyśl token weryfikacyjny (32–80 znaków, tylko litery, cyfry, `_` i `-`), np.
+   `openssl rand -hex 24`, i ustaw go jako sekret:
+   ```
+   npx wrangler secret put EBAY_DELETION_VERIFICATION_TOKEN
+   ```
+2. `EBAY_DELETION_ENDPOINT` jest już w `wrangler.toml` — musi być **dokładnie** tym adresem,
+   który wpiszesz w panelu eBaya (wchodzi do hasha, więc różnica w ukośniku psuje walidację).
+3. `npx wrangler deploy`
+4. W panelu eBaya: **Application Keys → Production → marketplace account deletion** — wpisz
+   ten sam adres i ten sam token, potem „Save". eBay od razu uderzy GET-em z challenge'em;
+   jeśli hash się zgadza, keyset zostaje włączony.
+
+Alternatywa to zaznaczenie „Not persisting eBay data" i wniosek o zwolnienie — ale skoro
+`market_prices`/`price_history` trzymają dane pochodzące z eBaya, to oświadczenie nie jest
+jednoznacznie prawdziwe, a eBay ostrzega przed karami za nieprawdziwe informacje.
+
 Żeby włączyć eBay, trzeba:
 1. Założyć darmowe konto na [developer.ebay.com](https://developer.ebay.com/) i w
    "Application Keys" wygenerować parę kluczy dla środowiska **Production**.
