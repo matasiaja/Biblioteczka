@@ -23,6 +23,11 @@ REPORT_EMAIL_TO = "mathyus@gmail.com"
 # EBAY_DELETION_VERIFICATION_TOKEN (wrangler secret put).
 EBAY_DELETION_ENDPOINT = "https://biblioteczka-functions.mathyus-823.workers.dev/ebay-deletion"
 
+# Rynek eBay, z którego biorą się ceny. EBAY_GB = funty, czyli ta sama waluta co CEX,
+# więc oba źródła da się porównać wprost (patrz bestMarketPrice() w index.html, które
+# wybiera najtańsze). Domyślny w kodzie EBAY_DE dawał euro obok funtów z CEX.
+EBAY_MARKETPLACE_ID = "EBAY_GB"
+
 # Dwa harmonogramy rozróżniane w scheduled() po event.cron:
 # - codziennie 3:00 UTC — stopniowe odświeżanie wycen (refreshMarketPrices())
 # - poniedziałki 8:00 UTC — cotygodniowy raport mailowy (sendWeeklyReportEmail())

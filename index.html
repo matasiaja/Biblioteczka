@@ -444,6 +444,15 @@ function setTheme(theme){
   renderTab();
 }
 
+// Waluta wyświetlania — wyłącznie warstwa prezentacji. W bazie ceny zostają w walucie
+// źródła (patrz formatPrice()), więc przełączanie tam i z powrotem niczego nie psuje
+// ani nie traci na zaokrąglaniu.
+function setDisplayCurrency(currency){
+  state.displayCurrency = currency;
+  localStorage.setItem('bib_display_currency', currency);
+  renderTab();
+}
+
 let state = {
   attrFilter: null,
   itemsLoaded: false,
@@ -460,6 +469,10 @@ let state = {
   toConsumeManualSort: localStorage.getItem('bib_to_consume_manual_sort') === '1',
   locale: localStorage.getItem('bib_locale') || 'pl',
   theme: localStorage.getItem('bib_theme') || 'dark',
+  // Waluta, w której POKAZUJEMY ceny (Ustawienia → Wygląd). Nie zmienia tego, co zapisujemy
+  // w bazie — źródła zostają w swoich walutach (CEX liczy w GBP, eBay w walucie rynku,
+  // Discogs w walucie wydania), a przeliczamy dopiero przy wyświetlaniu, po kursie z dnia.
+  displayCurrency: localStorage.getItem('bib_display_currency') || 'GBP',
   mfaPending: false,
   mfaChallengeFactorId: null,
   mfaFactorsLoaded: false,
@@ -1084,6 +1097,33 @@ function convertToGBP(amount, currency){
   const rate = state.fxRates && state.fxRates.rates && state.fxRates.rates[currency];
   if (!rate) return null;
   return amount / rate;
+}
+
+// Przelicznik między dowolnymi dwiema walutami, przez GBP jako oś (Frankfurter zwraca
+// kursy z bazą GBP, patrz loadFxRates()). null, gdy którejś waluty nie znamy albo kursy
+// jeszcze nie dojechały — tak samo jak convertToGBP(), wywołujący musi to obsłużyć.
+function convertCurrency(amount, from, to){
+  const gbp = convertToGBP(amount, from);
+  if (gbp == null) return null;
+  if (to === 'GBP') return gbp;
+  const rate = state.fxRates && state.fxRates.rates && state.fxRates.rates[to];
+  if (!rate) return null;
+  return gbp * rate;
+}
+
+const DISPLAY_CURRENCIES = ['GBP', 'PLN', 'EUR', 'USD'];
+const CURRENCY_SYMBOLS = { GBP: '£', PLN: 'zł', EUR: '€', USD: '$' };
+
+// Cena w walucie wyświetlania, z oryginałem w nawiasie, gdy przeliczaliśmy. Celowo
+// pokazujemy obie: przeliczona jest wygodna do porównań, oryginalna to ta, którą
+// naprawdę zapłacisz w sklepie. Gdy kursu brak — zostaje sam oryginał, bez zgadywania.
+function formatPrice(value, currency){
+  if (value == null) return '—';
+  const target = state.displayCurrency;
+  if (!currency || currency === target) return `${value} ${currency || target}`;
+  const converted = convertCurrency(value, currency, target);
+  if (converted == null) return `${value} ${currency}`;
+  return `${converted.toFixed(2)} ${target} (${value} ${currency})`;
 }
 
 function activeLoanFor(itemId){
@@ -3634,16 +3674,23 @@ async function bulkSetPurchasePrice(){
 // sprawdzenia CEX/eBay (item.market_prices, patrz cf-worker/worker.js). Źródła zostają
 // w swoich oryginalnych walutach zamiast sztucznego przeliczania na jedną (brak API
 // kursów walut w projekcie) — stąd osobny wiersz na każde źródło.
-function marketPriceRowHtml(p){
+// `cheapest` to nazwa źródła wskazanego przez bestMarketPrice() — odznaczamy je wprost,
+// bo od kiedy sygnał bierze najtańsze źródło zamiast stałej kolejności, trzeba widzieć,
+// o którym wierszu mówi werdykt "Kupuj".
+function marketPriceRowHtml(p, cheapest){
   if (!p || !p.found) return '';
+  const tag = p.source === cheapest ? ' <span class="badge ok">najtaniej</span>' : '';
+  // Adresy pochodzą z API źródeł (patrz worker.js) — starsze zapisy ich nie mają,
+  // więc link pokazujemy tylko wtedy, gdy faktycznie jest dokąd prowadzić.
+  const buy = p.url ? ` <a href="${escapeHtml(p.url)}" target="_blank" rel="noopener noreferrer" class="link" onclick="event.stopPropagation()">otwórz ↗</a>` : '';
   if (p.source === 'CEX'){
-    return `<div class="record-row"><dt>CEX</dt><dd>sprzedaż ${p.sellPrice ?? '—'} ${p.currency} · skup ${p.cashPrice ?? '—'} ${p.currency}</dd></div>`;
+    return `<div class="record-row"><dt>CEX</dt><dd>sprzedaż ${formatPrice(p.sellPrice, p.currency)} · skup ${p.cashPrice ?? '—'} ${p.currency}${tag}${buy}</dd></div>`;
   }
   if (p.source === 'eBay'){
-    return `<div class="record-row"><dt>eBay</dt><dd>${p.low}–${p.high} ${p.currency} (mediana ${p.median}, ${p.count} ofert)</dd></div>`;
+    return `<div class="record-row"><dt>eBay</dt><dd>mediana ${formatPrice(p.median, p.currency)} · widełki ${p.low}–${p.high} ${p.currency}, ${p.count} ofert${tag}${buy}</dd></div>`;
   }
   if (p.source === 'Discogs'){
-    return `<div class="record-row"><dt>Discogs</dt><dd>od ${p.lowestPrice} ${p.currency}${p.numForSale!=null?` (${p.numForSale} ofert)`:''}</dd></div>`;
+    return `<div class="record-row"><dt>Discogs</dt><dd>od ${formatPrice(p.lowestPrice, p.currency)}${p.numForSale!=null?` (${p.numForSale} ofert)`:''}${tag}${buy}</dd></div>`;
   }
   return '';
 }
@@ -3651,15 +3698,42 @@ function marketPriceRowHtml(p){
 // wolimy CEX (jedno konkretne "sellPrice"), potem Discogs (specyficzne dla muzyki, też
 // jedna cena — najniższa oferta), a eBay na końcu, bo to zawsze widełki, więc bierzemy
 // z niego medianę jako najbliższy odpowiednik pojedynczej ceny.
-function bestMarketPrice(item){
+// Po jednej reprezentatywnej cenie z każdego źródła: CEX ma konkretne "sellPrice",
+// Discogs najniższą ofertę, a eBay zawsze widełki — stąd mediana, jako najbliższy
+// odpowiednik pojedynczej ceny (najniższa oferta na eBayu bywa egzemplarzem uszkodzonym
+// albo niekompletnym, więc jako sygnał "tanio" wprowadzałaby w błąd).
+function marketPriceCandidates(item){
   const prices = item.market_prices || [];
+  const out = [];
   const cex = prices.find(p => p.source === 'CEX' && p.sellPrice != null);
-  if (cex) return { value: cex.sellPrice, currency: cex.currency };
+  if (cex) out.push({ value: cex.sellPrice, currency: cex.currency, source: 'CEX', url: cex.url || null });
   const discogs = prices.find(p => p.source === 'Discogs' && p.lowestPrice != null);
-  if (discogs) return { value: discogs.lowestPrice, currency: discogs.currency };
+  if (discogs) out.push({ value: discogs.lowestPrice, currency: discogs.currency, source: 'Discogs', url: discogs.url || null });
   const ebay = prices.find(p => p.source === 'eBay' && p.median != null);
-  if (ebay) return { value: ebay.median, currency: ebay.currency };
-  return null;
+  if (ebay) out.push({ value: ebay.median, currency: ebay.currency, source: 'eBay', url: ebay.url || null });
+  return out;
+}
+
+// NAJTAŃSZE źródło, nie pierwsze z brzegu — przy liście życzeń liczy się, gdzie kupisz
+// taniej, a nie które źródło uznaliśmy za ważniejsze. Porównujemy po przeliczeniu na GBP,
+// żeby zestawienie działało też, gdy źródła podają różne waluty. Gdy kursów jeszcze nie
+// ma (albo waluta jest nieznana), nie zgadujemy — wracamy do stałej kolejności
+// CEX → Discogs → eBay, czyli do zachowania sprzed tej zmiany.
+function bestMarketPrice(item){
+  const candidates = marketPriceCandidates(item);
+  if (!candidates.length) return null;
+  const comparable = candidates
+    .map(c => ({ ...c, gbp: convertToGBP(c.value, c.currency) }))
+    .filter(c => c.gbp != null);
+  if (comparable.length === candidates.length){
+    return comparable.reduce((a, b) => (b.gbp < a.gbp ? b : a));
+  }
+  // Bez kursów nadal da się wybrać najtańsze, o ile wszystkie źródła liczą w tej samej
+  // walucie — a tak jest w praktyce, odkąd eBay stoi na EBAY_GB obok funtowego CEX.
+  if (candidates.every(c => c.currency === candidates[0].currency)){
+    return candidates.reduce((a, b) => (b.value < a.value ? b : a));
+  }
+  return candidates[0];
 }
 
 // --- Najniższa widziana cena + sygnał "dobry moment na zakup" (lista życzeń) ---
@@ -3695,23 +3769,39 @@ const PRICE_SIGNAL_VERDICTS = { ok: 'Kupuj', accent: 'Pierwsza wycena', warn: 'C
 function priceSignal(item){
   const best = bestMarketPrice(item);
   if (!best) return null;
-  const priceText = `${best.value} ${best.currency}`;
-  if (item.target_price != null && (item.target_currency || 'GBP') === best.currency && best.value <= item.target_price){
-    return { tone: 'ok', pct: 0, label: `🎯 ${priceText}`, text: `Cena docelowa osiągnięta — ${priceText} (próg: ${item.target_price} ${best.currency})` };
+  // Źródło w opisie, bo od zmiany na "najtańsze" sygnał potrafi raz dotyczyć CEX,
+  // a raz eBaya — bez tej informacji nie wiadomo, gdzie właściwie iść kupić.
+  const priceText = `${formatPrice(best.value, best.currency)}${best.source ? ` (${best.source})` : ''}`;
+  // Kolumna "Cena" na liście jest wąska, więc tam sama kwota w walucie wyświetlania,
+  // bez oryginału w nawiasie — pełna wersja i tak siedzi w tooltipie (signal.text).
+  const shortValue = convertCurrency(best.value, best.currency, state.displayCurrency);
+  const shortLabel = shortValue != null
+    ? `${shortValue.toFixed(2)} ${state.displayCurrency}`
+    : `${best.value} ${best.currency}`;
+  // Próg porównujemy także między walutami — po przeliczeniu na walutę źródła. Bez tego
+  // cel wpisany w złotówkach nigdy by się nie odpalił przy cenie z CEX w funtach, a od
+  // kiedy walutę wyświetlania wybiera się w Ustawieniach, taka para jest całkiem zwykła.
+  // Gdy kursów nie ma, zostaje porównanie tylko przy zgodnej walucie — jak wcześniej.
+  const targetCurrency = item.target_currency || 'GBP';
+  const targetInBest = item.target_price == null ? null
+    : targetCurrency === best.currency ? item.target_price
+    : convertCurrency(item.target_price, targetCurrency, best.currency);
+  if (targetInBest != null && best.value <= targetInBest){
+    return { tone: 'ok', pct: 0, label: `🎯 ${shortLabel}`, text: `Cena docelowa osiągnięta — ${priceText} (próg: ${formatPrice(item.target_price, targetCurrency)})` };
   }
   const min = priceMinFor(item, best.currency);
   if (!min){
-    return { tone: 'accent', pct: 0, label: priceText, text: `${priceText} — pierwsza wycena, brak jeszcze historii do porównania` };
+    return { tone: 'accent', pct: 0, label: shortLabel, text: `${priceText} — pierwsza wycena, brak jeszcze historii do porównania` };
   }
   if (best.value <= min.value){
-    return { tone: 'ok', pct: 0, label: `🔥 ${priceText}`, text: `Najniżej dotąd — ${priceText}` };
+    return { tone: 'ok', pct: 0, label: `🔥 ${shortLabel}`, text: `Najniżej dotąd — ${priceText}` };
   }
   const pct = min.value > 0 ? ((best.value - min.value) / min.value) * 100 : 0;
   const minDate = min.at ? new Date(min.at).toLocaleDateString('pl-PL', { day: '2-digit', month: '2-digit', year: 'numeric' }) : null;
   return {
     tone: 'warn',
     pct,
-    label: `${priceText} (+${pct.toFixed(0)}%)`,
+    label: `${shortLabel} (+${pct.toFixed(0)}%)`,
     text: `${priceText} — ${pct.toFixed(0)}% powyżej minimum ${min.value} ${best.currency}${minDate ? ` z ${minDate}` : ''}`
   };
 }
@@ -3827,7 +3917,8 @@ function toggleInlineList(id, btn){
 
 function marketPriceHtml(item){
   const prices = item.market_prices || [];
-  const rows = prices.map(marketPriceRowHtml).join('');
+  const cheapest = (bestMarketPrice(item) || {}).source;
+  const rows = prices.map(p => marketPriceRowHtml(p, cheapest)).join('');
   // Cena zakupu to stała, ręcznie wpisana wartość referencyjna — celowo osobno od
   // "Cena po aktualizacji" (wynik ostatniego sprawdzenia CEX/eBay, który się zmienia).
   // Data + godzina ostatniej aktualizacji, żeby było jasne, jak świeży jest ten wynik.
@@ -3841,23 +3932,34 @@ function marketPriceHtml(item){
     .filter(([, m]) => m && m.value != null)
     .map(([currency, m]) => {
       const at = m.at ? new Date(m.at).toLocaleDateString('pl-PL', { day: '2-digit', month: '2-digit', year: 'numeric' }) : null;
-      return `<div class="record-row"><dt>Najniżej dotąd</dt><dd>${m.value} ${currency}${at ? ` <span class="meta">(${at})</span>` : ''}</dd></div>`;
+      return `<div class="record-row"><dt>Najniżej dotąd</dt><dd>${formatPrice(m.value, currency)}${at ? ` <span class="meta">(${at})</span>` : ''}</dd></div>`;
     }).join('');
   const signal = priceSignal(item);
   return `
     <div class="section-title" style="margin-top:4px;">Wycena</div>
     <dl class="record-fields">
-      ${item.purchase_price != null ? `<div class="record-row"><dt>Cena zakupu</dt><dd>${item.purchase_price} ${item.purchase_currency||'GBP'}</dd></div>` : ''}
+      ${item.purchase_price != null ? `<div class="record-row"><dt>Cena zakupu</dt><dd>${formatPrice(item.purchase_price, item.purchase_currency||'GBP')}</dd></div>` : ''}
       ${item.purchase_country ? `<div class="record-row"><dt>Kraj zakupu</dt><dd>${escapeHtml(item.purchase_country)}</dd></div>` : ''}
       ${item.is_gift ? `<div class="record-row"><dt>Prezent</dt><dd>🎁 Tak</dd></div>` : ''}
-      ${item.target_price != null ? `<div class="record-row"><dt>Cena docelowa</dt><dd>${item.target_price} ${item.target_currency||'GBP'}</dd></div>` : ''}
+      ${item.target_price != null ? `<div class="record-row"><dt>Cena docelowa</dt><dd>${formatPrice(item.target_price, item.target_currency||'GBP')}</dd></div>` : ''}
       ${rows || `<div class="record-row"><dt>Cena po aktualizacji</dt><dd class="meta">${escapeHtml(noPriceReason(item).long)}</dd></div>`}
       ${minRows}
     </dl>
     ${signal ? `<div class="meta" style="margin-bottom:8px;"><span class="badge ${signal.tone}">${PRICE_SIGNAL_VERDICTS[signal.tone]}</span> ${escapeHtml(signal.text)}</div>` : ''}
     <div class="meta" style="margin-bottom:10px;">${updated ? 'Ostatnia aktualizacja: ' + updated : 'Ceny CEX/eBay same się doszukają co jakiś czas w tle — możesz też sprawdzić od razu.'}</div>
     ${marketPriceButtonHtml(item)}
+    ${buyButtonHtml(item)}
   `;
+}
+
+// Przycisk prowadzący prosto do najtańszej znalezionej oferty. Świadomie osobny od
+// "Sprawdź cenę teraz": tamten odpytuje API, ten wychodzi z appki, a pomylenie ich
+// kosztowałoby niepotrzebne kliknięcie w cudzy sklep.
+function buyButtonHtml(item){
+  const best = bestMarketPrice(item);
+  if (!best || !best.url) return '';
+  const where = best.source === 'CEX' ? 'w CEX' : best.source === 'Discogs' ? 'na Discogs' : 'na eBayu';
+  return `<a class="btn" href="${escapeHtml(best.url)}" target="_blank" rel="noopener noreferrer" style="display:block;text-align:center;text-decoration:none;margin-bottom:10px;">🛒 Kup ${where} — ${escapeHtml(formatPrice(best.value, best.currency))} ↗</a>`;
 }
 
 // Przycisk "Sprawdź cenę teraz" pokazuje po lewej ostatnią wycenę rynkową ze strzałką
@@ -4667,6 +4769,11 @@ function renderSettings(main){
         <button class="btn ${state.theme==='dark' ? '' : 'secondary'}" onclick="setTheme('dark')">🌙 ${t('dark_theme')}</button>
         <button class="btn ${state.theme==='light' ? '' : 'secondary'}" onclick="setTheme('light')">☀️ ${t('light_theme')}</button>
       </div>
+      <div class="section-title" style="margin-top:14px;">Waluta wycen</div>
+      <div class="row">
+        ${DISPLAY_CURRENCIES.map(c=>`<button class="btn ${state.displayCurrency===c ? '' : 'secondary'}" onclick="setDisplayCurrency('${c}')">${CURRENCY_SYMBOLS[c]} ${c}</button>`).join('')}
+      </div>
+      <div class="meta" style="margin-top:8px;">${state.fxRates ? `Przeliczane po kursie z ${state.fxRates.date} (Frankfurter/EBC). Ceny w walucie źródła zostają widoczne w nawiasie — to je realnie zapłacisz.` : 'Kursy walut jeszcze się wczytują — do tego czasu ceny pokazujemy w walucie źródła.'}</div>
     </div>
     ${renderMfaCard()}
     <div class="card">

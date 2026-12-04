@@ -101,6 +101,8 @@ async function cexLookup(barcode) {
       found: true,
       source: 'CEX',
       name: box.boxName || '',
+      // Strona produktu w sklepie CEX — boxId jest jednocześnie SKU w adresie.
+      url: box.boxId ? `https://uk.webuy.com/product?sku=${encodeURIComponent(box.boxId)}` : null,
       sellPrice: box.sellPrice ?? null,   // za tyle CEX sprzedaje — najlepszy odpowiednik "ceny rynkowej"
       cashPrice: box.cashPrice ?? null,   // za tyle CEX skupuje gotówką — dolna granica wartości odsprzedaży
       exchangePrice: box.exchangePrice ?? null,
@@ -147,7 +149,9 @@ async function ebayLookup(q, env) {
     const token = await getEbayToken(env);
     const marketplace = env.EBAY_MARKETPLACE_ID || 'EBAY_DE';
     const seen = new Set();
-    const prices = [];
+    // Para cena+adres zamiast samej ceny — żeby po posortowaniu wiedzieć nie tylko ILE
+    // kosztuje najtańsza oferta, ale i GDZIE ona jest (przycisk "Kup" w appce).
+    const offers = [];
     let currency = null;
     for (const query of queries) {
       const searchUrl = new URL('https://api.ebay.com/buy/browse/v1/item_summary/search');
@@ -162,12 +166,13 @@ async function ebayLookup(q, env) {
         if (it.itemId) seen.add(it.itemId);
         const p = parseFloat(it.price?.value);
         if (isNaN(p)) continue;
-        prices.push(p);
+        offers.push({ price: p, url: it.itemWebUrl || null });
         if (!currency) currency = it.price?.currency || null;
       }
     }
-    if (!prices.length) return { found: false, source: 'eBay', queries };
-    prices.sort((a, b) => a - b);
+    if (!offers.length) return { found: false, source: 'eBay', queries };
+    offers.sort((a, b) => a.price - b.price);
+    const prices = offers.map(o => o.price);
     return {
       found: true,
       source: 'eBay',
@@ -176,6 +181,8 @@ async function ebayLookup(q, env) {
       median: prices[Math.floor(prices.length / 2)],
       count: prices.length,
       currency: currency || 'EUR',
+      // Adres NAJTAŃSZEJ oferty — mediana opisuje poziom cen, ale kupić chcesz najtaniej.
+      url: offers[0].url,
       queries
     };
   } catch (e) {
@@ -200,7 +207,8 @@ async function discogsLookup(releaseId) {
       source: 'Discogs',
       lowestPrice: data.lowest_price.value,
       currency: data.lowest_price.currency,
-      numForSale: data.num_for_sale ?? null
+      numForSale: data.num_for_sale ?? null,
+      url: `https://www.discogs.com/sell/release/${encodeURIComponent(releaseId)}`
     };
   } catch (e) {
     return { found: false, source: 'Discogs', error: String(e) };
@@ -348,15 +356,30 @@ async function refreshMarketPrices(env) {
 // dokładnie to, co user widzi w appce, bez utrzymywania dwóch osobnych definicji "co jest
 // najlepszą ceną" w dwóch miejscach naraz nie da się uniknąć (brak współdzielonego modułu
 // między przeglądarką a Workerem), więc trzymaj te dwie kopie zsynchronizowane przy zmianach.
-function bestMarketPriceServer(item) {
+function bestMarketPriceServer(item, rates) {
   const prices = item.market_prices || [];
+  const candidates = [];
   const cex = prices.find(p => p.source === 'CEX' && p.sellPrice != null);
-  if (cex) return { value: cex.sellPrice, currency: cex.currency };
+  if (cex) candidates.push({ value: cex.sellPrice, currency: cex.currency, source: 'CEX' });
   const discogs = prices.find(p => p.source === 'Discogs' && p.lowestPrice != null);
-  if (discogs) return { value: discogs.lowestPrice, currency: discogs.currency };
+  if (discogs) candidates.push({ value: discogs.lowestPrice, currency: discogs.currency, source: 'Discogs' });
   const ebay = prices.find(p => p.source === 'eBay' && p.median != null);
-  if (ebay) return { value: ebay.median, currency: ebay.currency };
-  return null;
+  if (ebay) candidates.push({ value: ebay.median, currency: ebay.currency, source: 'eBay' });
+  if (!candidates.length) return null;
+  // Najtańsze źródło, nie pierwsze z brzegu — bliźniak bestMarketPrice() w index.html,
+  // trzymaj obie kopie zsynchronizowane. Z kursami porównujemy po przeliczeniu na GBP,
+  // bez nich — tylko gdy wszystkie źródła liczą w tej samej walucie (tak jest, odkąd
+  // eBay stoi na EBAY_GB obok funtowego CEX); inaczej zostaje stara kolejność.
+  if (rates) {
+    const conv = candidates
+      .map(c => ({ ...c, gbp: convertToGBPServer(c.value, c.currency, rates) }))
+      .filter(c => c.gbp != null);
+    if (conv.length === candidates.length) return conv.reduce((a, b) => (b.gbp < a.gbp ? b : a));
+  }
+  if (candidates.every(c => c.currency === candidates[0].currency)) {
+    return candidates.reduce((a, b) => (b.value < a.value ? b : a));
+  }
+  return candidates[0];
 }
 
 function convertToGBPServer(amount, currency, rates) {
@@ -374,7 +397,7 @@ function computePortfolioPerformanceServer(items, rates) {
     if (i.purchase_price == null) continue;
     const purchaseGBP = convertToGBPServer(i.purchase_price, i.purchase_currency, rates);
     if (purchaseGBP == null) continue;
-    const best = bestMarketPriceServer(i);
+    const best = bestMarketPriceServer(i, rates);
     if (!best) continue;
     const marketGBP = convertToGBPServer(best.value, best.currency, rates);
     if (marketGBP == null) continue;
@@ -408,7 +431,7 @@ function perfRowHtmlServer(r) {
 // kolejność: wpisana cena docelowa bije automatyczne minimum). Zwraca null, gdy pozycja
 // nie ma jeszcze żadnej wyceny, więc nie ma o czym pisać w mailu.
 function wishlistSignalServer(item) {
-  const best = bestMarketPriceServer(item);
+  const best = bestMarketPriceServer(item, null);
   if (!best) return null;
   const priceText = `${best.value} ${best.currency}`;
   if (item.target_price != null && (item.target_currency || 'GBP') === best.currency && best.value <= item.target_price) {

@@ -43,6 +43,26 @@ po dodaniu pozycji, plus cykliczne odświeżanie w tle — patrz niżej):
   sprzedanych wymaga specjalnej zgody eBay Partner Network, niedostępnej dla zwykłego
   konta deweloperskiego), więc to przybliżenie "za ile inni teraz sprzedają".
 
+Sygnał „Kupuj / Czekaj" bierze **najtańsze** źródło, a nie z góry ustaloną kolejność
+(`bestMarketPrice()` w `index.html`, bliźniak `bestMarketPriceServer()` w `worker.js`) —
+przy liście życzeń liczy się, gdzie kupisz taniej, a nie które źródło uznaliśmy za
+ważniejsze. Źródła porównujemy po przeliczeniu na GBP; bez kursów — tylko gdy wszystkie
+podają tę samą walutę. Najtańsze źródło dostaje na karcie odznakę „najtaniej", a przycisk
+**„🛒 Kup …"** prowadzi prosto do konkretnej oferty (eBay zwraca adres najtańszej pozycji,
+CEX stronę produktu po `boxId`, Discogs listę ofert wydania). Starsze zapisy nie mają
+adresów, więc tam przycisku po prostu nie ma — pojawi się po kolejnym sprawdzeniu ceny.
+
+**Waluta wyświetlania** (Ustawienia → Wygląd → „Waluta wycen", GBP/PLN/EUR/USD) przelicza
+ceny po kursie z Frankfurtera, zostawiając oryginał w nawiasie — bo to jego realnie
+zapłacisz. To wyłącznie warstwa prezentacji: w bazie ceny zostają w walucie źródła, więc
+przełączanie niczego nie gubi. Cena docelowa też porównuje się między walutami, dzięki
+czemu próg wpisany w złotówkach działa przy cenie z CEX w funtach.
+
+Uwaga: `EBAY_MARKETPLACE_ID` jest ustawione na `EBAY_GB` (`wrangler.toml`), żeby eBay
+podawał funty — tę samą walutę co CEX, dzięki czemu oba źródła da się porównać wprost.
+Domyślny w kodzie `EBAY_DE` dawał euro obok funtów. Przy zmianie rynku pamiętaj, że razem
+z walutą zmieniają się oferty: z UK dochodzi cło i droższa wysyłka do Polski.
+
 Sprawdzone i odrzucone (wymagają płatnej subskrypcji albo nie mają żadnego publicznego
 API): PriceCharting (gry wideo), BookScouter/AbeBooks (książki), antykwariaty polskie i
 BoardGameGeek (brak API w ogóle — scraping byłby kruchy i prawnie ryzykowny).
@@ -85,9 +105,10 @@ jednoznacznie prawdziwe, a eBay ostrzega przed karami za nieprawdziwe informacje
    npx wrangler secret put EBAY_CLIENT_ID
    npx wrangler secret put EBAY_CLIENT_SECRET
    ```
-3. Opcjonalnie `npx wrangler secret put EBAY_MARKETPLACE_ID` (domyślnie `EBAY_DE`; Polska
-   nie ma własnego marketplace'u eBay, więc `EBAY_DE` jest najbliższym sensownym wyborem —
-   inne opcje np. `EBAY_GB`).
+3. `EBAY_MARKETPLACE_ID` jest zwykłą zmienną w `wrangler.toml` (nie sekretem), ustawioną
+   na `EBAY_GB` — funty, czyli ta sama waluta co CEX. Polska nie ma własnego
+   marketplace'u eBay, więc wybór jest między `EBAY_GB` (spójna waluta, ale cło i droższa
+   wysyłka z UK) a `EBAY_DE` (tańsza wysyłka, ale ceny w euro obok funtów z CEX).
 
 Cykliczne odświeżanie (co jakiś czas, w tle, bez klikania) wymaga dodatkowo klucza
 service_role z Supabase (Project Settings → API), bo Worker działa bez sesji
