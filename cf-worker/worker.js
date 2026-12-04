@@ -101,8 +101,9 @@ async function cexLookup(barcode) {
       found: true,
       source: 'CEX',
       name: box.boxName || '',
-      // Strona produktu w sklepie CEX — boxId jest jednocześnie SKU w adresie.
-      url: box.boxId ? `https://uk.webuy.com/product?sku=${encodeURIComponent(box.boxId)}` : null,
+      // Strona produktu w sklepie CEX. Format adresu to /product-detail/?id=<boxId> —
+      // sprawdzony na żywo; wcześniejsze zgadywanie (/product?sku=) dawało 404.
+      url: box.boxId ? `https://uk.webuy.com/product-detail/?id=${encodeURIComponent(box.boxId)}` : null,
       sellPrice: box.sellPrice ?? null,   // za tyle CEX sprzedaje — najlepszy odpowiednik "ceny rynkowej"
       cashPrice: box.cashPrice ?? null,   // za tyle CEX skupuje gotówką — dolna granica wartości odsprzedaży
       exchangePrice: box.exchangePrice ?? null,
